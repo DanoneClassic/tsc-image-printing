@@ -1,48 +1,88 @@
 # Архитектура
 
-Код лежит в `src/` (без пакета, два модуля): CLI/библиотека `print_label.py` и веб-GUI `gui.py`, который импортирует его как `pl`.
+Пакет `tsc_label` (`src/tsc_label/`) построен по слоям. Зависимости направлены только внутрь;
+это правило проверяет тест `tests/test_architecture.py`.
+
+```
+interfaces (cli, web)  ──►  application (service, ports)  ──►  domain (label, tspl, errors)
+                                      ▲
+                 rendering (Pillow), transport (TCP / COM / Windows) — реализуют ports
+```
+
+| Слой | Что знает | Чего не знает |
+|---|---|---|
+| `domain` | размеры, `Bitmap`, формат TSPL, ошибки | Pillow, сеть, файлы, HTTP |
+| `application` | сценарии и порты `Renderer`, `Transport` | Pillow, сокеты, argparse, HTTP |
+| `rendering` | Pillow: картинка/текст → `Bitmap` | принтер, CLI, веб |
+| `transport` | как доставить байты и спросить модель | Pillow, CLI, веб |
+| `interfaces` | разбор ввода, сборка сервиса, вывод | — (корень композиции) |
 
 ## Поток данных
 
 ```
-картинка | текст ──► 1-bit изображение ──► build_prn (TSPL) ──► validate_prn ──► send_raw ──► принтер
- image_to_label        mode "1", размер       SIZE/GAP/BITMAP/       проверка      TCP:9100 /
- text_to_label         = мм × DPI             PRINT                  длины данных  COM / Windows-очередь
+картинка | текст ──► Renderer.render ──► tspl.build_prn ──► tspl.validate_prn ──► Transport.send ──► принтер
+ImageContent          Bitmap 1 bpp,       SIZE/GAP/BITMAP/     проверка            TCP:9100 / COM /
+TextContent           размер = мм × DPI   PRINT                структуры           очередь Windows
 ```
 
-`.prn`-файл пропускает всё до `send_raw` и отправляется как есть.
+Готовый `.prn` пропускает всё до `Transport.send` и отправляется как есть.
 
-## src/print_label.py
+## domain
 
 | Элемент | Назначение |
 |---|---|
-| `label_dots(dpi, mm)` | миллиметры → точки |
-| `normalize_image`, `should_dither` | приведение режима/EXIF/прозрачности; фото или штрих-арт |
-| `image_to_label(path, dpi, dither, w, h, method)` | картинка → 1-bit; `METHODS`: auto, floyd, atkinson, bayer, threshold |
-| `load_font`, `wrap_text`, `_layout_text` | TrueType-шрифт с кириллицей (`FONTS_*`), перенос по словам |
-| `text_to_label(text, dpi, w, h, font_mm, align, bold)` | текст → 1-bit; возвращает `(img, размер шрифта в точках, помещается)`; `font_mm=None` — автоподбор |
-| `build_header`, `footer`, `build_prn` | сборка TSPL2 |
-| `validate_prn`, `extract_bitmap` | проверка собранного файла |
-| `Target` | куда печатать: TCP (`ip`,`port`), serial, Windows-принтер |
-| `query_model`, `detect_dpi` | запрос `~!T`; по умолчанию 203 dpi |
-| `send_raw(payload, target)` | отправка |
-| `parse_size("40" / "58x40")` | размер этикетки, мм |
-| `main()` | CLI (флаги — в `README.md`) |
+| `label.LabelSize` | размер в мм; `parse("58x40")`, `dots(dpi)` |
+| `label.label_dots`, `mm_to_dots`, `dpi_from_model` | миллиметры → точки; DPI по ответу `~!T` |
+| `label.Bitmap` | упакованный 1 bpp растр (бит 0 = чёрный), проверяет свою длину |
+| `label.ImageContent`, `TextContent` | что печатаем; валидируют себя при создании |
+| `label.RenderedLabel` | `Bitmap` + применённый метод / размер шрифта / `fits` |
+| `tspl.build_prn`, `check_prn`, `validate_prn`, `extract_bitmap` | единственный источник правды по формату TSPL |
+| `errors.LabelError` → `InvalidInput`, `RenderError`, `ValidationError`, `TransportError` | ошибки, текст которых показывается пользователю |
 
-## src/gui.py
+## application
 
-Локальный HTTP-сервер (`127.0.0.1:8765`, при занятом порте — следующий), страница встроена в константу `PAGE`.
+`LabelService(renderer, transport)` — все сценарии:
+
+| Метод | Действие |
+|---|---|
+| `check_printer()` | `PrinterInfo(model, dpi)`; при молчании принтера — `FALLBACK_DPI` |
+| `build(content, spec)` | `LabelJob`: определить DPI (если не задан) → отрендерить → собрать → провалидировать |
+| `preview_png(job)` | PNG для предпросмотра |
+| `send(raw)` | отправить собранную метку или готовый `.prn` |
+
+`LabelSpec(size, copies, dpi, emulator)` — как печатать. Порты описаны в `application/ports.py`.
+
+## Инфраструктура
+
+- `rendering/dither.py` — реестр `DITHERERS` (floyd, atkinson, bayer, threshold) и `auto`.
+- `rendering/image.py` — нормализация режима/EXIF/прозрачности, вписывание в этикетку.
+- `rendering/text.py` — TrueType-шрифт с кириллицей (`FONTS_*`), перенос по словам, автоподбор размера.
+- `transport/` — `TcpTransport`, `SerialTransport`, `WindowsSpoolerTransport`; `pyserial` и `pywin32` импортируются лениво.
+
+## interfaces
+
+- `cli.py` — команда `print-label` (флаги — в `README.md`).
+- `web/server.py` — команда `print-label-gui`: HTTP-сервер на `127.0.0.1:8765` (при занятом порте — следующий).
+  `Handler` отвечает только за HTTP, `LabelController` — за действия, `web/options.py` — за разбор опций,
+  страница лежит в `web/static/index.html`.
 
 | Эндпоинт | Действие |
 |---|---|
 | `GET /` | страница |
 | `POST /preview` | JSON `{png (base64), info}` |
-| `POST /print` | собирает и отправляет, возвращает лог |
+| `POST /print` | собирает и отправляет |
 | `POST /check` | запрос модели принтера |
 
-Тело запроса — файл или текст (UTF-8), опции — в заголовке `X-Opts` (URL-кодированный JSON: `conn, ip, port, serial, baud, win, emu, size, copies, dpi, dither, mode, fsize, align, bold`), имя файла — `X-Filename`. Лимит загрузки — `MAX_BODY`.
+Тело запроса — файл или текст (UTF-8), опции — в заголовке `X-Opts` (URL-кодированный JSON:
+`conn, ip, port, serial, baud, win, emu, size, copies, dpi, dither, mode, fsize, align, bold`),
+имя файла — `X-Filename`. Лимит загрузки — `MAX_BODY`. Запросы с чужим `Host`/`Origin` получают 403.
 
-Ключевые функции: `build_job` → `_text_label` / `_image_label`, `make_target`, `parse_font_mm`, `method_from_opt`.
+Ошибки: `LabelError` → 400 с текстом, всё остальное → 500 и трассировка в лог.
 
 ## Режим эмулятора
-`--emulator` / галка «Эмулятор» меняют формат BITMAP под `tsc-emulator` (CRLF, инверсия битов). На реальный принтер — не включать.
+`--emulator` / галка «Эмулятор» меняют формат BITMAP под `tsc-emulator` (CRLF, инверсия битов).
+Все отличия живут в `domain/tspl.py`. На реальный принтер — не включать.
+
+## Версия и сборка
+Версия берётся из git-тега (`hatch-vcs`). `scripts/build_exe.py` собирает исполняемые файлы PyInstaller
+из точек входа в `packaging/`; релизный процесс описан в `README.md`.

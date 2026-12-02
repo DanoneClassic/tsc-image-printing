@@ -1,35 +1,46 @@
-PY ?= python3
-VENV := .venv
-BIN := $(VENV)/bin
 TEXT ?= Привет
+VENV := .venv
+
+# uv, если установлен (сам ставит Python и зависимости); иначе обычный venv + pip
+ifneq ($(shell command -v uv 2>/dev/null),)
+RUN := uv run $(empty)
+ENV :=
+else
+RUN := $(VENV)/bin/
+ENV := $(VENV)/bin/print-label
+endif
 
 .DEFAULT_GOAL := help
-.PHONY: help venv gui run test dry check clean
+.PHONY: help gui run test dry check build release clean
 
 help: ## показать команды
-	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-6s %s\n", $$1, $$2}'
+	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
 
-$(BIN)/python:
-	$(PY) -m venv $(VENV)
-	$(BIN)/pip install -q pillow pyserial pytest
+$(VENV)/bin/print-label:
+	python3 -m venv $(VENV)
+	$(VENV)/bin/pip install -q -e . pytest
 
-venv: $(BIN)/python ## создать .venv и поставить зависимости
-
-gui: $(BIN)/python ## запустить GUI (http://127.0.0.1:8765)
-	$(BIN)/python src/gui.py
+gui: $(ENV) ## запустить GUI (http://127.0.0.1:8765)
+	$(RUN)print-label-gui
 
 run: gui
 
-test: $(BIN)/python ## прогнать тесты
-	$(BIN)/python -m pytest -q -p no:cacheprovider tests
+test: $(ENV) ## прогнать тесты (без принтера и сети)
+	$(RUN)pytest
 
-dry: $(BIN)/python ## собрать метку из TEXT="..." без печати
-	$(BIN)/python src/print_label.py --text "$(TEXT)" --dry-run
+dry: $(ENV) ## собрать метку из TEXT="..." без печати
+	$(RUN)print-label --text "$(TEXT)" --dry-run --dpi 203
 
-check: $(BIN)/python ## опросить принтер (модель, DPI)
-	$(BIN)/python src/print_label.py --check
+check: $(ENV) ## опросить принтер (модель, DPI)
+	$(RUN)print-label --check
 
-clean: ## удалить кэши и сгенерированные .prn / preview
-	rm -rf __pycache__ tests/__pycache__ .pytest_cache
-	rm -rf src/__pycache__
-	rm -f *.prn preview-*.png src/*.prn src/preview-*.png
+build: ## собрать исполняемые файлы в dist/ (нужен uv)
+	uv run --group build python scripts/build_exe.py
+
+release: ## выпустить релиз: make release VERSION=1.2.0
+	@sh scripts/release.sh "$(VERSION)"
+
+clean: ## удалить кэши, сборки и сгенерированные .prn / preview
+	find . -name __pycache__ -not -path './.venv/*' -prune -exec rm -rf {} +
+	rm -rf .pytest_cache build dist
+	rm -f *.prn preview-*.png
