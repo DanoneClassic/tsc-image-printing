@@ -1,0 +1,60 @@
+name: Release
+
+# Запускается тегом vX.Y.Z (make release VERSION=X.Y.Z):
+# тесты -> исполняемые файлы под Windows / Linux / macOS -> GitHub Release с файлами.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, suffix: windows.exe, ext: .exe }
+          - { os: ubuntu-latest, suffix: linux, ext: "" }
+          - { os: macos-latest, suffix: macos, ext: "" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # версия берётся из git-тегов
+      - uses: astral-sh/setup-uv@v6
+      - name: Сборка PyInstaller
+        run: uv run --python 3.12 --group build python scripts/build_exe.py
+      - name: Проверка и переименование
+        shell: bash
+        run: |
+          mkdir out
+          for name in print-label-gui print-label; do
+            "dist/$name${{ matrix.ext }}" --version
+            mv "dist/$name${{ matrix.ext }}" "out/$name-${{ github.ref_name }}-${{ matrix.suffix }}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.suffix }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # создание релиза
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Создать GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
